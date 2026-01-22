@@ -1,7 +1,7 @@
 """Build and solve inverse kinematics over a prediction horizon using MPC."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import mujoco
 import numpy as np
@@ -234,6 +234,54 @@ def _compute_goal_displacement(
     return goal_dq
 
 
+def _compute_time_varying_goals(
+    model: mujoco.MjModel,
+    tasks: Sequence[BaseTask],
+    predicted_configs: np.ndarray,
+    damping: float,
+    set_targets_at_step: Callable[[int], None],
+) -> np.ndarray:
+    """Compute goal displacements for each timestep with time-varying targets.
+
+    For each timestep k, this function:
+    1. Calls set_targets_at_step(k) to update task targets for that future time
+    2. Computes the goal displacement at predicted_configs[k] with those targets
+
+    The goal displacement at step k represents the optimal direction to move
+    from the predicted configuration at that step to satisfy the k-th targets.
+
+    Args:
+        model: MuJoCo model.
+        tasks: Sequence of kinematic tasks (their targets will be modified).
+        predicted_configs: Predicted configuration trajectory, shape (N+1, nq).
+        damping: Levenberg-Marquardt damping.
+        set_targets_at_step: Callback that sets task targets for timestep k.
+            Called with k=0 for current targets, k=1..N for future targets.
+
+    Returns:
+        Goal displacements for each timestep, shape (N, nv).
+        goal_dqs[k] is the displacement from predicted_configs[k] to satisfy
+        task targets at step k.
+    """
+    temp_config = Configuration(model)
+    horizon = len(predicted_configs) - 1
+    nv = model.nv
+
+    goal_dqs = np.zeros((horizon, nv))
+
+    for k in range(horizon):
+        # Set task targets for this timestep
+        set_targets_at_step(k)
+
+        # Update configuration to predicted position at step k
+        temp_config.update(q=predicted_configs[k])
+
+        # Compute goal displacement from this configuration with these targets
+        goal_dqs[k] = _compute_goal_displacement(temp_config, tasks, damping)
+
+    return goal_dqs
+
+
 def _linearize_tasks_at_configs(
     model: mujoco.MjModel,
     tasks: Sequence[BaseTask],
@@ -369,6 +417,7 @@ def _build_mpc_problem(
     limits: Sequence[Limit],
     predicted_configs: np.ndarray,
     config: IKMPCConfig,
+    set_targets_at_step: Optional[Callable[[int], None]] = None,
 ) -> MPCProblem:
     """Build MPCProblem from current linearization.
 
@@ -378,6 +427,10 @@ def _build_mpc_problem(
         limits: Sequence of limits.
         predicted_configs: Predicted configuration trajectory.
         config: MPC solver configuration.
+        set_targets_at_step: Optional callback to set task targets for each
+            timestep in the horizon. If provided, enables time-varying target
+            tracking. Called with k=0 for current targets, k=1..N-1 for future.
+            If None, uses constant targets (original behavior).
 
     Returns:
         Configured MPCProblem instance.
@@ -390,17 +443,39 @@ def _build_mpc_problem(
     # Build dynamics matrices
     A, B = _build_dynamics_matrices(nv, dt)
 
-    # Compute goal displacement from tasks at current config
-    goal_dq = _compute_goal_displacement(configuration, tasks, config.damping)
-
-    # Scale goal to be achievable over horizon
-    # The total displacement target is goal_dq
-    # State x_k represents cumulative displacement from q0
-    # So goal state is goal_dq (total displacement to achieve)
-    goal_state = goal_dq
-
     # Initial state is zero (no displacement yet)
     initial_state = np.zeros(nv)
+
+    # Compute goal displacements - either time-varying or constant
+    if set_targets_at_step is not None:
+        # Time-varying targets: compute goal for each timestep
+        goal_dqs = _compute_time_varying_goals(
+            model, tasks, predicted_configs, config.damping, set_targets_at_step
+        )
+        # Restore targets to current (step 0) after computing all goals
+        set_targets_at_step(0)
+
+        # Terminal goal is the goal at the last step
+        goal_state = goal_dqs[-1]
+
+        # Build target states for time-varying tracking
+        # At step k, the target state is goal_dqs[k] - the displacement from q0
+        # that would satisfy task targets at step k
+        target_states = np.zeros(horizon * nv)
+        for k in range(horizon):
+            target_states[k * nv:(k + 1) * nv] = goal_dqs[k]
+    else:
+        # Original behavior: constant target (current task targets only)
+        goal_dq = _compute_goal_displacement(configuration, tasks, config.damping)
+        goal_state = goal_dq
+
+        # Linear interpolation to goal for stage costs
+        target_states = None
+        if config.stage_state_cost_weight is not None and config.stage_state_cost_weight > 0:
+            target_states = np.zeros(horizon * nv)
+            for k in range(horizon):
+                alpha = (k + 1) / horizon
+                target_states[k * nv:(k + 1) * nv] = alpha * goal_dq
 
     # Build constant limit constraints (e.g., VelocityLimit - same at every timestep)
     D_const, e_const = _build_constant_limit_constraints(configuration, limits, dt)
@@ -447,19 +522,8 @@ def _build_mpc_problem(
             ineq_input_matrix = None
             ineq_vector = np.array([1e10])
 
-    # Determine if we need stage state cost (for tracking intermediate targets)
-    # For IK, we typically just want terminal cost, but stage cost helps smoothness
+    # Determine stage state cost weight
     stage_state_cost = config.stage_state_cost_weight
-    terminal_cost = config.terminal_cost_weight
-
-    # If using stage state cost, set target_states to linearly interpolate to goal
-    target_states = None
-    if stage_state_cost is not None and stage_state_cost > 0:
-        # Linear interpolation: at step k, target is (k/horizon) * goal_dq
-        target_states = np.zeros(horizon * nv)
-        for k in range(horizon):
-            alpha = (k + 1) / horizon
-            target_states[k * nv:(k + 1) * nv] = alpha * goal_dq
 
     return MPCProblem(
         transition_state_matrix=A,
@@ -468,7 +532,7 @@ def _build_mpc_problem(
         ineq_input_matrix=ineq_input_matrix,
         ineq_vector=ineq_vector,
         nb_timesteps=horizon,
-        terminal_cost_weight=terminal_cost,
+        terminal_cost_weight=config.terminal_cost_weight,
         stage_state_cost_weight=stage_state_cost,
         stage_input_cost_weight=config.stage_input_cost_weight,
         initial_state=initial_state,
@@ -482,6 +546,7 @@ def solve_ik_mpc(
     tasks: Sequence[BaseTask],
     config: IKMPCConfig,
     limits: Optional[Sequence[Limit]] = None,
+    set_targets_at_step: Optional[Callable[[int], None]] = None,
 ) -> IKMPCResult:
     """Solve differential IK over a prediction horizon using MPC.
 
@@ -495,6 +560,23 @@ def solve_ik_mpc(
         tasks: Sequence of kinematic tasks to satisfy.
         config: MPC solver configuration.
         limits: Sequence of limits to enforce. Defaults to ConfigurationLimit.
+        set_targets_at_step: Optional callback to set task targets for each
+            timestep in the horizon. This enables time-varying target tracking,
+            allowing the MPC to anticipate where targets are heading.
+
+            The callback is called with k=0 for current targets, k=1..N-1 for
+            future targets at time t + k*dt. Example usage:
+
+                def set_targets(k: int) -> None:
+                    future_frame = motion_data.get_frame(current_idx + k)
+                    for task in tasks:
+                        task.set_target(future_frame.get_target(task.name))
+
+                result = solve_ik_mpc(config, tasks, mpc_config,
+                                      set_targets_at_step=set_targets)
+
+            If None (default), uses constant targets (original behavior where
+            MPC only sees current task targets, not future trajectory).
 
     Returns:
         IKMPCResult containing velocity trajectory and predicted states.
@@ -533,6 +615,7 @@ def solve_ik_mpc(
             limits=limits,
             predicted_configs=predicted_configs,
             config=config,
+            set_targets_at_step=set_targets_at_step,
         )
 
         # Solve QP
@@ -581,6 +664,7 @@ def build_ik_mpc(
     tasks: Sequence[BaseTask],
     config: IKMPCConfig,
     limits: Optional[Sequence[Limit]] = None,
+    set_targets_at_step: Optional[Callable[[int], None]] = None,
 ) -> MPCProblem:
     """Build the MPC problem without solving it.
 
@@ -591,6 +675,8 @@ def build_ik_mpc(
         tasks: Sequence of kinematic tasks.
         config: MPC solver configuration.
         limits: Sequence of limits. Defaults to ConfigurationLimit.
+        set_targets_at_step: Optional callback to set task targets for each
+            timestep. See solve_ik_mpc for details.
 
     Returns:
         MPCProblem ready for solving.
@@ -608,4 +694,5 @@ def build_ik_mpc(
         limits=limits,
         predicted_configs=predicted_configs,
         config=config,
+        set_targets_at_step=set_targets_at_step,
     )
