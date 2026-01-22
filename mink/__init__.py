@@ -34,6 +34,7 @@ from .limits import (
     VelocityLimit,
 )
 from .solve_ik import build_ik, solve_ik
+from .solve_ik_mpc import build_ik_mpc, solve_ik_mpc, IKMPCConfig, IKMPCResult
 from .tasks import (
     ComTask,
     DampingTask,
@@ -59,6 +60,10 @@ __all__ = (
     "Configuration",
     "build_ik",
     "solve_ik",
+    "build_ik_mpc",
+    "solve_ik_mpc",
+    "IKMPCConfig",
+    "IKMPCResult",
     "DampingTask",
     "FrameTask",
     "RelativeFrameTask",
